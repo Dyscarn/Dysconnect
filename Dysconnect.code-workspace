@@ -13,6 +13,35 @@
 		]
 	},
 	
+	"tasks": {
+		"version": "2.0.0",
+		"tasks": [
+			{
+				"label": "Dysconnect: Run tests",
+				"type": "shell",
+				"command": "lute run ./tests/run.luau",
+				"group": {
+					"kind": "build",
+					"isDefault": false
+				},
+				"options": {
+					"cwd": "${workspaceFolder}"
+				},
+				"runOptions": {
+					"runOn": "default"
+				},
+				"presentation": {
+					"reveal": "always",
+					"clear": true,
+					"echo": true,
+					"focus": true,
+					"panel": "shared",
+					"showReuseMessage": true
+				}
+			},
+		]
+	},
+	
 	"settings": {
 		"[lua]": {
 			"editor.defaultFormatter": "JohnnyMorganz.stylua",
