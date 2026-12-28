@@ -7,8 +7,8 @@ const Config = require("../Config")
 const BinaryCodec = require("../Net/BinaryCodec")
 const IdentifierRegistry = require("./IdentifierRegistry")
 
-const function GetSizeOfBatchEvent(name: string, Args: Types.Args): number
-	local Size = 4 + #name
+const function GetSizeOfBatchEvent(Args: Types.Args): number
+	local Size = 5 --4 + 1 for event id
 	for i = 1, Args.n do
 		const Arg = Args[i]
 		-- + 1 for tag
@@ -22,11 +22,11 @@ const function UnpackArgTable(ArgTable: { [any]: any }): ...any
 end
 
 const function PackArgumentsForNetwork(Name: string, Arguments: Types.Args): { any }
+	const NameId = IdentifierRegistry.GetIDFromName(Name)
 	if Arguments.n == 0 then
-		return { Name, {} }
+		return { NameId }
 	end
 
-	local NameId = IdentifierRegistry.GetIDFromName(Name)
 	--calculate the total size of the buffer
 	local TotalSize = 1 --1 for event name id
 	const PreparedArgs = {} :: {
@@ -76,10 +76,8 @@ const function PackArgumentsForNetwork(Name: string, Arguments: Types.Args): { a
 	if Arguments.n == 1 then
 		buffer.writeu16(PacketBuffer, 0, NameId)
 		buffer.writeu8(PacketBuffer, 2, 1)
-		const Offset = 3
-
-		buffer.writeu8(PacketBuffer, Offset, PreparedArgs[1].Tag)
-		BinaryCodec.Writers[PreparedArgs[1].Tag](PacketBuffer, Offset + 1, PreparedArgs[1].Value, InstanceList)
+		buffer.writeu8(PacketBuffer, 3, PreparedArgs[1].Tag)
+		BinaryCodec.GetWriter(PreparedArgs[1].Tag)(PacketBuffer, 4, PreparedArgs[1].Value, InstanceList)
 	else
 		buffer.writeu16(PacketBuffer, 0, NameId)
 		buffer.writeu8(PacketBuffer, 2, Arguments.n)
@@ -89,7 +87,7 @@ const function PackArgumentsForNetwork(Name: string, Arguments: Types.Args): { a
 			--write le tag first
 			buffer.writeu8(PacketBuffer, Offset, Item.Tag)
 			--write it and increment the offset based on it
-			Offset = BinaryCodec.Writers[Item.Tag](PacketBuffer, Offset + 1, Item.Value, InstanceList)
+			Offset = BinaryCodec.GetWriter(Item.Tag)(PacketBuffer, Offset + 1, Item.Value, InstanceList)
 		end
 	end
 
@@ -126,7 +124,7 @@ const function UnpackArgumentsFromNetwork(Arguments: { any }): (string, { [any]:
 
 		Offset = 3
 		const Tag = buffer.readu8(PacketBuffer, Offset)
-		const Value = BinaryCodec.Readers[Tag](PacketBuffer, Offset + 1, InstanceList)
+		const Value = BinaryCodec.GetReader(Tag)(PacketBuffer, Offset + 1, InstanceList)
 		Unpacked[1] = Value
 	else
 		Unpacked = table.create(ArgCount) :: Types.Args
@@ -140,7 +138,7 @@ const function UnpackArgumentsFromNetwork(Arguments: { any }): (string, { [any]:
 			Offset += 1
 
 			--get correspondent value
-			const Value, NewCursor = BinaryCodec.Readers[Tag](PacketBuffer, Offset, InstanceList)
+			const Value, NewCursor = BinaryCodec.GetReader(Tag)(PacketBuffer, Offset, InstanceList)
 
 			--put it in the param table
 			Unpacked[i] = Value
@@ -158,7 +156,6 @@ const function PackBatchEnvelope(Entries: { Types.BatchPacket }): (buffer, { Ins
 	local TotalSize = 4
 
 	const InstanceList = {} :: { Instance }
-	const InstanceMap = {} :: { [Instance]: number }
 
 	const Prepared = {} :: {
 		{
@@ -170,7 +167,8 @@ const function PackBatchEnvelope(Entries: { Types.BatchPacket }): (buffer, { Ins
 	}
 
 	for _, Entry in Entries do
-		TotalSize += 4 + #Entry.EventName
+		-- TotalSize += 4 + #Entry.EventName
+		TotalSize += 5 --4 + 1 for event id
 
 		const EntryArgs = {} :: { { Tag: number, Value: any, Size: number } }
 		local EntrySize = 0
@@ -178,13 +176,6 @@ const function PackBatchEnvelope(Entries: { Types.BatchPacket }): (buffer, { Ins
 		for i = 1, Entry.Args.n do
 			const Value = Entry.Args[i]
 			const Tag = BinaryCodec.GetTagFromValue(Value)
-
-			if Tag == BinaryCodec.Enum.Instance then
-				if not InstanceMap[Value] then
-					table.insert(InstanceList, Value)
-					InstanceMap[Value] = #InstanceList
-				end
-			end
 
 			const PayloadSize = BinaryCodec.GetPayloadSize(Tag, Value)
 			EntrySize += 1 + PayloadSize
@@ -211,8 +202,6 @@ const function PackBatchEnvelope(Entries: { Types.BatchPacket }): (buffer, { Ins
 
 	buffer.writeu16(Buffer, Offset, EntryCount)
 	Offset += 2
-	buffer.writeu16(Buffer, Offset, #InstanceList)
-	Offset += 2
 
 	for _, Payload in Prepared do
 		Payload.Offset = Offset
@@ -229,7 +218,7 @@ const function PackBatchEnvelope(Entries: { Types.BatchPacket }): (buffer, { Ins
 		for _, Arg in Payload.Args do
 			buffer.writeu8(Buffer, Offset, Arg.Tag)
 			Offset += 1
-			Offset = BinaryCodec.Writers[Arg.Tag](Buffer, Offset, Arg.Value, InstanceList)
+			Offset = BinaryCodec.GetWriter(Arg.Tag)(Buffer, Offset, Arg.Value, InstanceList)
 		end
 	end
 
@@ -240,8 +229,6 @@ const function UnpackBatchEnvelope(Buffer: buffer, InstanceList: { Instance }): 
 	local Offset = 0
 
 	const EntryCount = buffer.readu16(Buffer, Offset)
-	Offset += 2
-	const _InstanceCount = buffer.readu16(Buffer, Offset)
 	Offset += 2
 
 	const Entries = {} :: { Types.ReceivedBatchPacket }
@@ -262,7 +249,7 @@ const function UnpackBatchEnvelope(Buffer: buffer, InstanceList: { Instance }): 
 		for i = 1, ArgCount do
 			const Tag = buffer.readu8(Buffer, Offset)
 			Offset += 1
-			const Value, NewOffset = BinaryCodec.Readers[Tag](Buffer, Offset, InstanceList)
+			const Value, NewOffset = BinaryCodec.GetReader(Tag)(Buffer, Offset, InstanceList)
 			Args[i] = Value
 			Offset = NewOffset
 		end

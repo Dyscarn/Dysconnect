@@ -8,8 +8,92 @@ const Config = require("../Config")
 const PacketSerializer = require("./PacketSerializer")
 const ExhaustionDetector = require("../Net/ExhaustionDetector")
 const ConnectionRegistry = require("../Net/ConnectionRegistry")
+const IdentifierAllocator = require("../Net/IdentifierAllocator")
+const ReadyRegistry = require("../Net/ReadyRegistry")
 
 const IS_SERVER = RunService:IsServer()
+
+type InboundPacket = {
+	Args: { any },
+	Type: Types.NetworkEventType,
+}
+
+const BufferedInbound: { InboundPacket } = {}
+const DeferredInbound: { InboundPacket } = {}
+
+const function IsIdAssignmentPacket(Args: { any }): boolean
+	const First = Args[1]
+
+	if typeof(First) == "string" then
+		return First == "__IdAssignment"
+	end
+
+	if typeof(First) == "buffer" and buffer.len(First) >= 2 then
+		return buffer.readu16(First, 0) == 0
+	end
+
+	return false
+end
+
+const function HasUnknownTopLevelID(Args: { any }): boolean
+	const First = Args[1]
+
+	if typeof(First) ~= "buffer" or buffer.len(First) < 2 then
+		return false
+	end
+
+	const ID = buffer.readu16(First, 0)
+	return IdentifierAllocator.GetObjectByID(ID) == nil
+end
+
+const function AreBatchEnvelopeIdsKnown(Envelope: any): boolean
+	if typeof(Envelope) ~= "buffer" or buffer.len(Envelope) < 2 then
+		return true
+	end
+
+	const EntryCount = buffer.readu16(Envelope, 0)
+	local Offset = 2
+
+	for _ = 1, EntryCount do
+		if Offset + 5 > buffer.len(Envelope) then
+			return true
+		end
+
+		const ID = buffer.readu16(Envelope, Offset)
+		if IdentifierAllocator.GetObjectByID(ID) == nil then
+			return false
+		end
+
+		const EntrySize = buffer.readu16(Envelope, Offset + 3)
+		Offset += 5 + EntrySize
+	end
+
+	return true
+end
+
+const function CanProcessPacket(Args: { any }): boolean
+	if HasUnknownTopLevelID(Args) then
+		return false
+	end
+
+	const First = Args[1]
+	if typeof(First) ~= "buffer" or buffer.len(First) < 2 then
+		return true
+	end
+
+	-- ID 1 is reserved for "__Batch"
+	if buffer.readu16(First, 0) ~= 1 then
+		return true
+	end
+
+	const Result = table.pack(pcall(PacketSerializer.UnpackArgumentsFromNetwork, Args))
+	if Result[1] and Result[2] == "__Batch" then
+		const DecodedArgs = Result[3] :: any
+		return AreBatchEnvelopeIdsKnown(DecodedArgs[1])
+	end
+
+	return true
+end
 
 const function Fire(player: Player, event: RemoteEvent | UnreliableRemoteEvent | RemoteFunction, name: string, Type: Types.InvokableType, ...): ...any
 	if Config.Debug.SentPackets then
@@ -63,9 +147,37 @@ const function OnRemoteEventPacket(Player: Player?, Args: { any }, Type: Types.N
 		return
 	end
 
+	if not IS_SERVER then
+		if not ReadyRegistry.IsClientReady() then
+			if not IsIdAssignmentPacket(Args) then
+				table.insert(BufferedInbound, {
+					Args = Args,
+					Type = Type,
+				})
+				return
+			end
+		end
+
+		if HasUnknownTopLevelID(Args) then
+			table.insert(DeferredInbound, {
+				Args = Args,
+				Type = Type,
+			})
+			return
+		end
+	end
+
 	const Name, DecodedArgs, _ArgCount, InstanceCount = PacketSerializer.UnpackArgumentsFromNetwork(Args)
 
 	if Name == "__Batch" then
+		if not IS_SERVER and not AreBatchEnvelopeIdsKnown(DecodedArgs[1]) then
+			table.insert(DeferredInbound, {
+				Args = Args,
+				Type = Type,
+			})
+			return
+		end
+
 		if Config.Debug.ReceivedPackets and (Type ~= "UREMOTE_EVENT" or not Config.Debug.ExcludeUnreliable) then
 			const BufferLength = Args[1] and typeof(Args[1]) == "buffer" and buffer.len(Args[1]) or #Name
 			print(
@@ -77,7 +189,7 @@ const function OnRemoteEventPacket(Player: Player?, Args: { any }, Type: Types.N
 
 		for _, Entry in Entries do
 			if Config.Debug.ReceivedPackets and (Type ~= "UREMOTE_EVENT" or not Config.Debug.ExcludeUnreliable) and (Entry.EventName:sub(0, 2) ~= "__" or not Config.Debug.ExcludeReserved) then
-				const BufferLength = PacketSerializer.GetSizeOfBatchEvent(Entry.EventName, Entry.Args)
+				const BufferLength = PacketSerializer.GetSizeOfBatchEvent(Entry.Args)
 				const NameLength = #Entry.EventName
 				const ArgsLength = math.max(0, BufferLength - NameLength)
 				print(
@@ -153,9 +265,38 @@ const function OnRemoteFunctionPacket(Player: Player?, Args: { any }): any
 		return
 	end
 
-	const CompressedResults = PacketSerializer.PackArgumentsForNetwork("_RFunc", Results) --using a dummy name, ignore
+	const CompressedResults = PacketSerializer.PackArgumentsForNetwork("__RFunc", Results) --using a dummy name, ignore
 
 	return CompressedResults
+end
+
+const function FlushBufferedPackets()
+	if IS_SERVER or #BufferedInbound == 0 then
+		return
+	end
+
+	const Buffered = table.clone(BufferedInbound)
+	table.clear(BufferedInbound)
+
+	for _, Packet in Buffered do
+		OnRemoteEventPacket(nil, Packet.Args, Packet.Type)
+	end
+end
+
+const function RetryDeferredPackets()
+	if IS_SERVER or not ReadyRegistry.IsClientReady() then
+		return
+	end
+
+	while #DeferredInbound > 0 do
+		const Packet = DeferredInbound[1]
+		if not CanProcessPacket(Packet.Args) then
+			break
+		end
+
+		table.remove(DeferredInbound, 1)
+		OnRemoteEventPacket(nil, Packet.Args, Packet.Type)
+	end
 end
 
 return table.freeze({
@@ -163,4 +304,6 @@ return table.freeze({
 	Fire = Fire,
 	OnRemoteEventPacket = OnRemoteEventPacket,
 	OnRemoteFunctionPacket = OnRemoteFunctionPacket,
+	FlushBufferedPackets = FlushBufferedPackets,
+	RetryDeferredPackets = RetryDeferredPackets,
 })

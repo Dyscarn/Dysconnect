@@ -32,7 +32,7 @@ const Config = {
 		Strict = true,
 	}),
 	--[=[
-		@interface ExhaustionDetection
+		@interface Authority
 		@within Dysconnect
 		
 		Configuration for per-player network exhaustion detection.
@@ -41,11 +41,13 @@ const Config = {
 		
 		Modifiable in the network script or in [Dysconnect.Init].
 		
+		.AllowJsonFromClients boolean -- If the server should accept JSON arguments from events. This is important as they're large and slow to process.
 		.RateLimit number -- Maximum accumulated usage before requests are rejected.
 		.RateDropPerSecond number -- Rate at which accumulated usage decays per second.
 		.URemoteEventRateIncreaseMult number -- Amount of usage added by each [UnreliableRemoteEvent] call.
 	]=]
-	ExhaustionDetection = table.freeze({
+	Authority = table.freeze({
+		AllowJsonFromClients = true,
 		RateLimit = 50,
 		RateDropPerSecond = 18,
 		URemoteEventRateIncreaseMult = 0,
@@ -68,6 +70,23 @@ const Config = {
 		BatchByDefault = true,
 		MaxBatchSize = 16, --KB
 	}),
+	--[=[
+		@interface Readiness
+		@within Dysconnect
+		
+		Configuration for handling events while a client is still syncing remote IDs with the server.
+		
+		Modifiable in the network script or in [Dysconnect.Init].
+		
+		.EventsToUnreadyPlayers "Queue" | "Drop" -- How events explicitly targeting a player that hasn't finished syncing IDs are handled. `Queue` holds them until the player is ready, `Drop` discards them.
+		.BroadcastsToUnreadyPlayers "Skip" | "Queue" -- How broadcasts ([Dysconnect.FireAllClientConnection]) handle players that aren't ready yet. `Skip` only sends to ready players, `Queue` holds the broadcast for each unready player until they're ready.
+		.RemoteFunctionsToUnreadyPlayers "Wait" | "Drop" -- How [RemoteFunction] invocations targeting an unready player are handled. `Wait` yields until the player is ready, `Drop` skips the invocation and returns `nil`.
+	]=]
+	Readiness = table.freeze({
+		EventsToUnreadyPlayers = "Queue" :: "Queue" | "Drop",
+		BroadcastsToUnreadyPlayers = "Skip" :: "Skip" | "Queue",
+		RemoteFunctionsToUnreadyPlayers = "Wait" :: "Wait" | "Drop",
+	}),
 }
 
 --[=[
@@ -77,13 +96,15 @@ const Config = {
 	Configurations to apply to the network service when initializing.
 	
 	.DebugConfig Debug -- Read [Debug].
-	.ExhaustionDetectionConfig ExhaustionDetection -- Read [ExhaustionDetection].
+	.AuthorityConfig Authority -- Read [Authority].
 	.Batching Batching -- Read [Batching].
+	.Readiness Readiness -- Read [Readiness].
 ]=]
 export type InitConfig = {
 	DebugConfig: typeof(Config.Debug)?,
-	ExhaustionDetectionConfig: typeof(Config.ExhaustionDetection)?,
+	AuthorityConfig: typeof(Config.Authority)?,
 	Batching: typeof(Config.Batching)?,
+	Readiness: typeof(Config.Readiness)?,
 }
 
 return Config
