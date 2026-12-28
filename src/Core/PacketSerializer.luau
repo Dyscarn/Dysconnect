@@ -105,6 +105,12 @@ const function UnpackArgumentsFromNetwork(Arguments: { any }): (string, { [any]:
 		return PacketBuffer, Unpacked, 0, 0
 	end
 
+	--0 arg events are sent as just the event ID to save space
+	if typeof(PacketBuffer) == "number" then
+		const Unpacked = { n = 0 }
+		return IdentifierRegistry.GetNameFromID(PacketBuffer), Unpacked, 0, 0
+	end
+
 	--if it's not, halt, supposing it's already unpacked
 	if typeof(PacketBuffer) ~= "buffer" then
 		const Packed = table.pack(table.unpack(Arguments))

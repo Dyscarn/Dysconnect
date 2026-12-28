@@ -398,7 +398,7 @@ const function GetPayloadSize(tag: number, value: any): number
 	elseif tag == TAG_LONGSTRING then
 		return 2 + #value
 	elseif tag == TAG_LONGERSTRING then
-		return 3 + #value
+		return 4 + #value
 	elseif tag == TAG_JSON then
 		const encoded = HttpService:JSONEncode(value)
 		return 4 + #encoded
@@ -552,11 +552,11 @@ WRITERS = {
 		if len > 4_294_967_295 then
 			warn(`[Dysconnect] String "{Value} exceeds 65535 character limit for LongString!"`)
 			buffer.writeu32(Buffer, Count, 0)
-			return Count + 3
+			return Count + 4
 		end
 		buffer.writeu32(Buffer, Count, len)
-		buffer.writestring(Buffer, Count + 3, Value)
-		return Count + 3 + len
+		buffer.writestring(Buffer, Count + 4, Value)
+		return Count + 4 + len
 	end,
 
 	[TAG_CFRAMEPOS] = function(Buffer: buffer, Count: number, Value: CFrame): number
@@ -874,7 +874,7 @@ READERS = {
 
 	[TAG_LONGERSTRING] = function(Buffer: buffer, Count: number): (string, number)
 		const len = buffer.readu32(Buffer, Count)
-		return buffer.readstring(Buffer, Count + 3, len), Count + 3 + len
+		return buffer.readstring(Buffer, Count + 4, len), Count + 4 + len
 	end,
 
 	[TAG_CFRAMEPOS] = function(Buffer: buffer, Count: number): (CFrame, number)
