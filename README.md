@@ -52,7 +52,7 @@ This approach provides several optimizations:
 
 * **Custom serialization**: Supported types (including [Vector2](https://create.roblox.com/docs/reference/engine/datatypes/Vector2), [Vector3](https://create.roblox.com/docs/reference/engine/datatypes/Vector3), [CFrame](https://create.roblox.com/docs/reference/engine/datatypes/CFrame), [Color3](https://create.roblox.com/docs/reference/engine/datatypes/Color3), [UDim2](https://create.roblox.com/docs/reference/engine/datatypes/UDim2), [TweenInfo](https://create.roblox.com/docs/reference/engine/datatypes/TweenInfo) and other Roblox data types) have dedicated encoding and decoding logic.
 
-* **Table serialization**: Each key and value in a table carries its own type identifier so it's possible to encode every key and value individually.
+* **Table serialization**: Tables use compact variable-length counts, empty tables take no payload, and maps/arrays share a single type tag when all keys/values (or items) use the same type. Mixed tables still carry a type identifier per key and value.
 
 Strings, existing buffers, and JSON-encoded values are length-prefixed, allowing the decoder to determine where each payload ends. Values that use JSON encoding can also be represented through the same tagged serialization system.
 

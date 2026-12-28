@@ -45,6 +45,7 @@ const TAG_UINT8 = 31
 const TAG_UINT16 = 32
 const TAG_UINT32 = 33
 const TAG_CFRAMEPOS = 34
+const TAG_EMPTY_TABLE = 35
 
 const BinaryCodec = {
 	Enum = {
@@ -83,6 +84,7 @@ const BinaryCodec = {
 		UInt16 = TAG_UINT16,
 		UInt32 = TAG_UINT32,
 		CFramePos = TAG_CFRAMEPOS,
+		EmptyTable = TAG_EMPTY_TABLE,
 	} :: { [string]: number },
 }
 
@@ -116,6 +118,7 @@ const FIXED_SIZES = table.freeze({
 	[TAG_UINT16] = 2,
 	[TAG_UINT32] = 4,
 	[TAG_CFRAMEPOS] = 12,
+	[TAG_EMPTY_TABLE] = 0,
 }) :: { number }
 
 --tweeninfo stuffs
@@ -219,6 +222,10 @@ const function GetTagFromValue(Value: any): number
 	end
 
 	if Type == "table" then
+		if next(Value) == nil then
+			return TAG_EMPTY_TABLE
+		end
+
 		return IsArray(Value) and TAG_ARRAY or TAG_MAP
 	end
 
@@ -252,6 +259,104 @@ const function GetTagFromValue(Value: any): number
 end
 BinaryCodec.GetTagFromValue = GetTagFromValue
 
+const function GetCountSize(Value: number): number
+	if Value < 128 then
+		return 1
+	elseif Value < 16_384 then
+		return 2
+	end
+
+	return 3
+end
+
+const function WriteCount(Buffer: buffer, Offset: number, Value: number): number
+	local Remaining = Value
+	while Remaining >= 128 do
+		buffer.writeu8(Buffer, Offset, (Remaining % 128) + 128)
+		Offset += 1
+		Remaining = math.floor(Remaining / 128)
+	end
+
+	buffer.writeu8(Buffer, Offset, Remaining)
+	return Offset + 1
+end
+
+const function ReadCount(Buffer: buffer, Offset: number): (number, number)
+	--each byte only holds 7 bits of the count, the high bit (128) is a flag saying another byte follows
+	--so we chop off the flag with % 128, multiply by 2^shift to put those 7 bits in the right spot, and add it to the total
+	--then shift += 7 for the next byte since the next group of 7 bits starts 7 bits higher
+	--
+	--okay
+	-- -dys
+	local Value = 0
+	local Shift = 0
+
+	while true do
+		const Byte = buffer.readu8(Buffer, Offset)
+		Offset += 1
+
+		Value += (Byte % 128) * (2 ^ Shift)
+		if Byte < 128 then
+			break
+		end
+
+		Shift += 7
+		if Shift > 14 then
+			error(`[Dysconnect] Invalid table count encoding!`)
+		end
+	end
+
+	if Value > 65535 then
+		error(`[Dysconnect] Invalid table count encoding!`)
+	end
+
+	return Value, Offset
+end
+
+const function GetSharedArrayTag(Value: { any }, Length: number): number?
+	if Length == 0 then
+		return nil
+	end
+
+	const FirstTag = GetTagFromValue(Value[1])
+	for Index = 2, Length do
+		if GetTagFromValue(Value[Index]) ~= FirstTag then
+			return nil
+		end
+	end
+
+	return FirstTag
+end
+
+const function AnalyzeMap(Value: { any }): (number, number?, number?)
+	local Count = 0
+	local KeyTag: number? = nil
+	local ValueTag: number? = nil
+	local KeysShared = true
+	local ValuesShared = true
+
+	for Key, Val in Value do
+		Count += 1
+
+		const CurrentKeyTag = GetTagFromValue(Key)
+		const CurrentValueTag = GetTagFromValue(Val)
+
+		if KeyTag == nil then
+			KeyTag = CurrentKeyTag
+		elseif KeyTag ~= CurrentKeyTag then
+			KeysShared = false
+		end
+
+		if ValueTag == nil then
+			ValueTag = CurrentValueTag
+		elseif ValueTag ~= CurrentValueTag then
+			ValuesShared = false
+		end
+	end
+
+	return Count, if KeysShared then KeyTag else nil, if ValuesShared then ValueTag else nil
+end
+
 const function GetPayloadSize(tag: number, value: any): number
 	--if it has a fixed size, return that
 	if FIXED_SIZES[tag] then
@@ -259,16 +364,32 @@ const function GetPayloadSize(tag: number, value: any): number
 	end
 
 	if tag == TAG_MAP then
-		--yuh you kinda get the point
-		--iterate through every item blah blah add their size to the total blah blah BORING.
-		local total = 2
-		for Key, Value in value do
-			const KeyTag = GetTagFromValue(Key)
-			const ValueTag = GetTagFromValue(Value)
+		const TableCount, SharedKeyTag, SharedValueTag = AnalyzeMap(value)
+		local total = 1 + GetCountSize(TableCount)
 
-			total += (1 + GetPayloadSize(KeyTag, Key))
-			total += (1 + GetPayloadSize(ValueTag, Value))
+		if SharedKeyTag ~= nil then
+			total += 1
 		end
+		if SharedValueTag ~= nil then
+			total += 1
+		end
+
+		for Key, Val in value do
+			if SharedKeyTag ~= nil then
+				total += GetPayloadSize(SharedKeyTag, Key)
+			else
+				const KeyTag = GetTagFromValue(Key)
+				total += 1 + GetPayloadSize(KeyTag, Key)
+			end
+
+			if SharedValueTag ~= nil then
+				total += GetPayloadSize(SharedValueTag, Val)
+			else
+				const ValueTag = GetTagFromValue(Val)
+				total += 1 + GetPayloadSize(ValueTag, Val)
+			end
+		end
+
 		return total
 	end
 
@@ -288,11 +409,23 @@ const function GetPayloadSize(tag: number, value: any): number
 	elseif tag == TAG_NUMBERSEQUENCE then
 		return 1 + (#value.Keypoints * 12)
 	elseif tag == TAG_ARRAY then
-		local total = 2
-		for _, Item in value do
-			const ItemTag = GetTagFromValue(Item)
-			total += 1 + GetPayloadSize(ItemTag, Item)
+		const Length = #value
+		const SharedTag = GetSharedArrayTag(value, Length)
+		local total = 1 + GetCountSize(Length)
+
+		if SharedTag ~= nil then
+			total += 1
+			for Index = 1, Length do
+				total += GetPayloadSize(SharedTag, value[Index])
+			end
+		else
+			for Index = 1, Length do
+				const Item = value[Index]
+				const ItemTag = GetTagFromValue(Item)
+				total += 1 + GetPayloadSize(ItemTag, Item)
+			end
 		end
+
 		return total
 	end
 
@@ -321,6 +454,10 @@ WRITERS = {
 	end,
 
 	[TAG_TRUE] = function(_Buffer: buffer, Count: number): number
+		return Count
+	end,
+
+	[TAG_EMPTY_TABLE] = function(_Buffer: buffer, Count: number): number
 		return Count
 	end,
 
@@ -421,7 +558,7 @@ WRITERS = {
 		buffer.writestring(Buffer, Count + 3, Value)
 		return Count + 3 + len
 	end,
-	
+
 	[TAG_CFRAMEPOS] = function(Buffer: buffer, Count: number, Value: CFrame): number
 		const pos = Value.Position
 		buffer.writef32(Buffer, Count, pos.X)
@@ -554,42 +691,46 @@ WRITERS = {
 	end,
 
 	[TAG_MAP] = function(Buffer: buffer, Count: number, Value: { any }, InstanceList: { Instance }): number
-		--not using utils here just in case i wanna reuse this for a different game
-		local TableCount = 0
-		for _, _ in Value do
-			TableCount += 1
-		end
+		const TableCount, SharedKeyTag, SharedValueTag = AnalyzeMap(Value)
 
 		if TableCount > 65535 then
 			error(`[Dysconnect] Can't send a table with {TableCount} entries! Aborting buffering... (max is 65535)`)
 		end
 
-		buffer.writeu16(Buffer, Count, TableCount) --write le count
-		Count += 2
+		const Flags = (if SharedKeyTag ~= nil then 1 else 0) + (if SharedValueTag ~= nil then 2 else 0)
+		buffer.writeu8(Buffer, Count, Flags)
+		Count += 1
+		Count = WriteCount(Buffer, Count, TableCount)
+
+		if SharedKeyTag ~= nil then
+			buffer.writeu8(Buffer, Count, SharedKeyTag)
+			Count += 1
+		end
+		if SharedValueTag ~= nil then
+			buffer.writeu8(Buffer, Count, SharedValueTag)
+			Count += 1
+		end
 
 		for key, val in Value do
-			const KeyTag = GetTagFromValue(key)
-			const ValueTag = GetTagFromValue(val)
-
-			--write le key
-			buffer.writeu8(Buffer, Count, KeyTag)
-			Count += 1
-			const KeyWriter = GetWriter(KeyTag)
-			if not KeyWriter then
-				Count += 1 --skip the value
-				continue
+			local KeyTag: number
+			if SharedKeyTag ~= nil then
+				KeyTag = SharedKeyTag
+			else
+				KeyTag = GetTagFromValue(key)
+				buffer.writeu8(Buffer, Count, KeyTag)
+				Count += 1
 			end
-			Count = KeyWriter(Buffer, Count, key, InstanceList)
+			Count = GetWriter(KeyTag)(Buffer, Count, key, InstanceList)
 
-			--write le value after le key
-			buffer.writeu8(Buffer, Count, ValueTag)
-			Count += 1
-			const ValueWriter = GetWriter(ValueTag)
-			if not ValueWriter then
-				Count += 1 --skip the value
-				continue
+			local ValueTag: number
+			if SharedValueTag ~= nil then
+				ValueTag = SharedValueTag
+			else
+				ValueTag = GetTagFromValue(val)
+				buffer.writeu8(Buffer, Count, ValueTag)
+				Count += 1
 			end
-			Count = ValueWriter(Buffer, Count, val, InstanceList)
+			Count = GetWriter(ValueTag)(Buffer, Count, val, InstanceList)
 		end
 
 		return Count
@@ -614,19 +755,27 @@ WRITERS = {
 			error(`[Dysconnect] Can't send a table with {len} entries! Aborting buffering... (max is 65535)`)
 		end
 
-		buffer.writeu16(Buffer, Count, len)
-		Count += 2
+		const SharedTag = GetSharedArrayTag(Value, len)
+		buffer.writeu8(Buffer, Count, if SharedTag ~= nil then 1 else 0)
+		Count += 1
+		Count = WriteCount(Buffer, Count, len)
+
+		if SharedTag ~= nil then
+			buffer.writeu8(Buffer, Count, SharedTag)
+			Count += 1
+		end
 
 		for Index = 1, len do
 			const Item = Value[Index]
-			const ItemTag = GetTagFromValue(Item)
-			buffer.writeu8(Buffer, Count, ItemTag)
-			Count += 1
-			const Writer = GetWriter(ItemTag)
-			if not Writer then
-				continue
+			local ItemTag: number
+			if SharedTag ~= nil then
+				ItemTag = SharedTag
+			else
+				ItemTag = GetTagFromValue(Item)
+				buffer.writeu8(Buffer, Count, ItemTag)
+				Count += 1
 			end
-			Count = Writer(Buffer, Count, Item, InstanceList)
+			Count = GetWriter(ItemTag)(Buffer, Count, Item, InstanceList)
 		end
 
 		return Count
@@ -655,6 +804,10 @@ READERS = {
 
 	[TAG_TRUE] = function(_Buffer: buffer, Count: number): (true, number)
 		return true, Count
+	end,
+
+	[TAG_EMPTY_TABLE] = function(_Buffer: buffer, Count: number): ({ any }, number)
+		return {}, Count
 	end,
 
 	[TAG_INT8] = function(Buffer: buffer, Count: number): (number, number)
@@ -815,42 +968,53 @@ READERS = {
 	end,
 
 	[TAG_MAP] = function(Buffer: buffer, Count: number, InstanceList: { Instance }): ({ any }, number)
-		const count = buffer.readu16(Buffer, Count)
-		Count += 2
+		const Flags = buffer.readu8(Buffer, Count)
+		Count += 1
+
+		local TableCount
+		TableCount, Count = ReadCount(Buffer, Count)
+
+		local SharedKeyTag: number? = nil
+		if Flags % 2 == 1 then
+			SharedKeyTag = buffer.readu8(Buffer, Count)
+			Count += 1
+		end
+
+		local SharedValueTag: number? = nil
+		if Flags >= 2 then
+			SharedValueTag = buffer.readu8(Buffer, Count)
+			Count += 1
+		end
 
 		const Table = {}
-		for _ = 1, count do
-			--read le key
-			const KeyTag = buffer.readu8(Buffer, Count)
-			Count += 1
-			const KeyReader = GetReader(KeyTag)
-			if not KeyReader then
-				Count += 1 --skip the value
-				continue
-			end
+		for _ = 1, TableCount do
 			local Key
-			Key, Count = KeyReader(Buffer, Count, InstanceList)
+			if SharedKeyTag ~= nil then
+				Key, Count = GetReader(SharedKeyTag)(Buffer, Count, InstanceList)
+			else
+				const KeyTag = buffer.readu8(Buffer, Count)
+				Count += 1
+				Key, Count = GetReader(KeyTag)(Buffer, Count, InstanceList)
+			end
+
+			local Value
+			if SharedValueTag ~= nil then
+				Value, Count = GetReader(SharedValueTag)(Buffer, Count, InstanceList)
+			else
+				const ValueTag = buffer.readu8(Buffer, Count)
+				Count += 1
+				Value, Count = GetReader(ValueTag)(Buffer, Count, InstanceList)
+			end
 
 			if Key == nil then
-				warn(`[Dysconnect] Nil map key, skipping.`)
+				warn("[Dysconnect] Nil map key, skipping.")
 				continue
 			end
 			if Key ~= Key then --this might look stupid BUT it works
-				warn(`[Dysconnect] NaN map key, skipping.`)
+				warn("[Dysconnect] NaN map key, skipping.")
 				continue
 			end
 
-			--read le value
-			const ValueTag = buffer.readu8(Buffer, Count :: any)
-			Count += 1
-			const ValueReader = GetReader(ValueTag)
-			if not ValueReader then
-				continue
-			end
-			local Value
-			Value, Count = ValueReader(Buffer, Count, InstanceList)
-
-			--set the damn thing
 			Table[Key] = Value
 		end
 
@@ -866,8 +1030,11 @@ READERS = {
 	end,
 
 	[TAG_ARRAY] = function(Buffer: buffer, Count: number, InstanceList: { Instance }, Depth: number): ({ any }, number)
-		const len = buffer.readu16(Buffer, Count)
-		Count += 2
+		const Flags = buffer.readu8(Buffer, Count)
+		Count += 1
+
+		local len
+		len, Count = ReadCount(Buffer, Count)
 
 		if Depth ~= nil then
 			if Depth > 32 then
@@ -878,16 +1045,22 @@ READERS = {
 			Depth = 1
 		end
 
+		local SharedTag: number? = nil
+		if Flags % 2 == 1 then
+			SharedTag = buffer.readu8(Buffer, Count)
+			Count += 1
+		end
+
 		const Result = table.create(len)
 		for Index = 1, len do
-			const ItemTag = buffer.readu8(Buffer, Count)
-			Count += 1
-			const Reader = GetReader(ItemTag)
-			if not Reader then
-				continue
-			end
 			local Item
-			Item, Count = Reader(Buffer, Count, InstanceList, Depth)
+			if SharedTag ~= nil then
+				Item, Count = GetReader(SharedTag)(Buffer, Count, InstanceList, Depth)
+			else
+				const ItemTag = buffer.readu8(Buffer, Count)
+				Count += 1
+				Item, Count = GetReader(ItemTag)(Buffer, Count, InstanceList, Depth)
+			end
 			Result[Index] = Item
 		end
 
