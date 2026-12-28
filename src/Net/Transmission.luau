@@ -8,9 +8,35 @@ const Types = require("../Types")
 const Config = require("../Config")
 const IdentifierAllocator = require("./IdentifierAllocator")
 const ConnectionRegistry = require("./ConnectionRegistry")
+const ReadyRegistry = require("./ReadyRegistry")
 const PacketSerializer = require("../Core/PacketSerializer")
 
 const IS_SERVER = RunService:IsServer()
+
+const function BypassesReadiness(name: string): boolean
+	return name == "__IdAssignment" or name == "__ClientReady"
+end
+
+const function InvokePlayer(
+	Player: Player,
+	Event: RemoteEvent | UnreliableRemoteEvent | RemoteFunction,
+	Name: string,
+	Type: Types.InvokableType,
+	CompressedArguments: { any },
+	BypassReadiness: boolean
+): ...any
+	if not BypassReadiness and not ReadyRegistry.IsReady(Player) then
+		if Config.Readiness.RemoteFunctionsToUnreadyPlayers == "Drop" then
+			return nil
+		end
+
+		if not ReadyRegistry.WaitUntilReady(Player) then
+			return nil
+		end
+	end
+
+	return PacketDispatcher.Fire(Player, Event, Name, Type, CompressedArguments)
+end
 
 const Transmission = { AddToQueue = nil :: ((player: (Player | { Player } | "All")?, name: string, Type: Types.RemoteType, Args: Types.Args) -> ())? }
 
@@ -68,7 +94,7 @@ const function CreateMissingID(name: string)
 	end
 
 	const NewId = GenerateIdForName(name)
-	Transmission.FireAllClientConnection("__IdAssignment", "REMOTE_EVENT", CreateMissingIdBuffer(name, NewId), Transmission.FireOptions({ Batch = false }))
+	Transmission.FireAllClientConnection("__IdAssignment", "REMOTE_EVENT", CreateMissingIdBuffer(name, NewId), false, Transmission.FireOptions({ Batch = false }))
 end
 
 --[=[
@@ -120,7 +146,26 @@ function Transmission.FireAllClientConnection(name: string, Type: Types.RemoteTy
 		return
 	end
 
-	instance:FireAllClients(PacketSerializer.PackArgumentsForNetwork(name, CleanArgs :: Types.Args))
+	const CompressedArguments = PacketSerializer.PackArgumentsForNetwork(name, CleanArgs :: Types.Args)
+
+	if BypassesReadiness(name) then
+		instance:FireAllClients(CompressedArguments)
+	else
+		for _, Player in ReadyRegistry.GetReadyPlayers() do
+			(instance :: RemoteEvent):FireClient(Player, CompressedArguments)
+		end
+
+		if Config.Readiness.BroadcastsToUnreadyPlayers == "Queue" then
+			for _, Player in ReadyRegistry.GetUnreadyPlayers() do
+				ReadyRegistry.Enqueue(Player, {
+					EventName = name,
+					EventType = Type,
+					Args = CleanArgs :: Types.Args,
+					Batch = false,
+				})
+			end
+		end
+	end
 
 	if Config.Debug.SentPackets then
 		print(`[Dysconnect (DEBUG)] Fired event of type "{Type}" with name "{name}".\n{debug.traceback()}`)
@@ -210,24 +255,75 @@ function Transmission.FireClientConnection(target: Player | { Player }, name: st
 	CreateMissingID(name)
 
 	const Arguments = table.pack(...) --using table.pack() to add `Arguments.n`
-
 	const ShouldBatch, CleanArgs = PacketSerializer.ExtractFireOptions(Arguments)
+	const BypassReadiness = BypassesReadiness(name)
+
+	if Type == "REMOTE_FUNCTION" then
+		const CompressedArguments = PacketSerializer.PackArgumentsForNetwork(name, CleanArgs :: Types.Args)
+
+		if typeof(target) == "table" then
+			const Results = {}
+			for _, player: Player in target do
+				Results[player.UserId] = table.pack(InvokePlayer(player, event, name, Type, CompressedArguments, BypassReadiness))
+			end
+			return Results
+		end
+
+		return InvokePlayer(target :: Player, event, name, Type, CompressedArguments, BypassReadiness)
+	end
+
 	if ShouldBatch and Transmission.AddToQueue then
 		Transmission.AddToQueue(target, name, Type :: Types.RemoteType, CleanArgs :: Types.Args)
 		return
 	end
 
 	const CompressedArguments = PacketSerializer.PackArgumentsForNetwork(name, CleanArgs :: Types.Args)
+	const EventType: Types.RemoteType = Type :: any
+
+	if BypassReadiness then
+		if typeof(target) == "table" then
+			const Results = {}
+			for _, player: Player in target do
+				Results[player.UserId] = table.pack(PacketDispatcher.Fire(player, event, name, Type, CompressedArguments))
+			end
+			return Results
+		end
+
+		return PacketDispatcher.Fire(target :: Player, event, name, Type, CompressedArguments)
+	end
 
 	if typeof(target) == "table" then
 		const Results = {}
 		for _, player: Player in target do
-			Results[player.UserId] = table.pack(PacketDispatcher.Fire(player, event, name, Type, CompressedArguments))
+			if ReadyRegistry.IsReady(player) then
+				Results[player.UserId] = table.pack(PacketDispatcher.Fire(player, event, name, Type, CompressedArguments))
+			elseif Config.Readiness.EventsToUnreadyPlayers == "Queue" then
+				ReadyRegistry.Enqueue(player, {
+					EventName = name,
+					EventType = EventType,
+					Args = CleanArgs :: Types.Args,
+					Batch = false,
+				})
+			end
 		end
 		return Results
 	end
 
-	return PacketDispatcher.Fire(target, event, name, Type, CompressedArguments)
+	const TargetPlayer = target :: Player
+	if not ReadyRegistry.IsReady(TargetPlayer) then
+		if Config.Readiness.EventsToUnreadyPlayers == "Queue" then
+			ReadyRegistry.Enqueue(TargetPlayer, {
+				EventName = name,
+				EventType = EventType,
+				Args = CleanArgs :: Types.Args,
+				Batch = false,
+			})
+		end
+
+		return nil
+	end
+
+	return PacketDispatcher.Fire(TargetPlayer, event, name, Type, CompressedArguments)
 end
 
 --[=[
@@ -269,6 +365,10 @@ function Transmission.FireServerConnection(name: string, Type: Types.InvokableTy
 	const Arguments = table.pack(...)
 
 	if Type == "REMOTE_FUNCTION" then
+		if not BypassesReadiness(name) then
+			ReadyRegistry.WaitUntilClientReady()
+		end
+
 		if Config.Debug.SentPackets and (name:sub(0, 2) ~= "__" or not Config.Debug.ExcludeReserved) then
 			print(`[Dysconnect (DEBUG)] Fired event of type "REMOTE_FUNCTION" with name "{name}".\n{debug.traceback()}`)
 		end
@@ -289,6 +389,10 @@ function Transmission.FireServerConnection(name: string, Type: Types.InvokableTy
 	if ShouldBatch and Transmission.AddToQueue then
 		Transmission.AddToQueue(nil, name, Type, CleanArgs :: Types.Args)
 		return
+	end
+
+	if not BypassesReadiness(name) then
+		ReadyRegistry.WaitUntilClientReady()
 	end
 
 	if Config.Debug.SentPackets and (name:sub(0, 2) ~= "__" or not Config.Debug.ExcludeReserved) then
@@ -320,6 +424,10 @@ function Transmission.FireConnection(name: string, ...)
 	end
 
 	Transmission.WaitForInit()
+
+	if not IS_SERVER then
+		ReadyRegistry.WaitUntilClientReady()
+	end
 
 	const Bindable = Transmission.Instances["BINDABLE_EVENT"] :: BindableEvent
 	if not Bindable then

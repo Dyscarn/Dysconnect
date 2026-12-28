@@ -124,6 +124,13 @@ export type BuiltFireOptions = FireOptions & {
 	__DysconnectFireOptions: true,
 }
 
+export type PendingEvent = {
+	EventName: string,
+	EventType: RemoteType,
+	Args: Args,
+	Batch: boolean,
+}
+
 export type Args = {
 	n: number,
 	[number]: any,

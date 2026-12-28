@@ -70,6 +70,23 @@ const Config = {
 		BatchByDefault = true,
 		MaxBatchSize = 16, --KB
 	}),
+	--[=[
+		@interface Readiness
+		@within Dysconnect
+		
+		Configuration for handling events while a client is still syncing remote IDs with the server.
+		
+		Modifiable in the network script or in [Dysconnect.Init].
+		
+		.EventsToUnreadyPlayers "Queue" | "Drop" -- How events explicitly targeting a player that hasn't finished syncing IDs are handled. `Queue` holds them until the player is ready, `Drop` discards them.
+		.BroadcastsToUnreadyPlayers "Skip" | "Queue" -- How broadcasts ([Dysconnect.FireAllClientConnection]) handle players that aren't ready yet. `Skip` only sends to ready players, `Queue` holds the broadcast for each unready player until they're ready.
+		.RemoteFunctionsToUnreadyPlayers "Wait" | "Drop" -- How [RemoteFunction] invocations targeting an unready player are handled. `Wait` yields until the player is ready, `Drop` skips the invocation and returns `nil`.
+	]=]
+	Readiness = table.freeze({
+		EventsToUnreadyPlayers = "Queue" :: "Queue" | "Drop",
+		BroadcastsToUnreadyPlayers = "Skip" :: "Skip" | "Queue",
+		RemoteFunctionsToUnreadyPlayers = "Wait" :: "Wait" | "Drop",
+	}),
 }
 
 --[=[
@@ -81,11 +98,13 @@ const Config = {
 	.DebugConfig Debug -- Read [Debug].
 	.AuthorityConfig Authority -- Read [Authority].
 	.Batching Batching -- Read [Batching].
+	.Readiness Readiness -- Read [Readiness].
 ]=]
 export type InitConfig = {
 	DebugConfig: typeof(Config.Debug)?,
 	AuthorityConfig: typeof(Config.Authority)?,
 	Batching: typeof(Config.Batching)?,
+	Readiness: typeof(Config.Readiness)?,
 }
 
 return Config

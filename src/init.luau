@@ -52,6 +52,7 @@
 ]]
 
 const RunService = game:GetService("RunService")
+const Players = game:GetService("Players")
 
 const Types = require("@self/Types")
 const Config = require("@self/Config")
@@ -62,6 +63,7 @@ const PacketDispatcher = require("@self/Core/PacketDispatcher")
 const ConnectionRegistry = require("@self/Net/ConnectionRegistry")
 const ExhaustionDetector = require("@self/Net/ExhaustionDetector")
 const IdentifierRegistry = require("@self/Core/IdentifierRegistry")
+const ReadyRegistry = require("@self/Net/ReadyRegistry")
 
 const IS_SERVER = RunService:IsServer()
 
@@ -69,6 +71,7 @@ const RESERVED_IDS = table.freeze({
 	__IdAssignment = 0,
 	__Batch = 1,
 	__RFunc = 2,
+	__ClientReady = 3,
 }) :: { [string]: number }
 for Name, ID in RESERVED_IDS do
 	IdentifierRegistry.GenerateIdForName(Name, ID)
@@ -102,6 +105,7 @@ end
 const function Destroy()
 	script:ClearAllChildren()
 	ConnectionRegistry.Destroy()
+	ReadyRegistry.Clear()
 end
 
 @native
@@ -132,11 +136,11 @@ const function ServerIdAssignment(Player: Player)
 		Offset += 2
 	end
 
-	Transmission.FireClientConnection(Player, "__IdAssignment", "REMOTE_EVENT" :: Types.InvokableType, Packet, Transmission.FireOptions({ Batch = false }))
+	Transmission.FireClientConnection(Player, "__IdAssignment", "REMOTE_EVENT", Packet, true, Transmission.FireOptions({ Batch = false }))
 end
 
 @native
-const function ClientIdAssignment(Packet: buffer)
+const function ClientIdAssignment(Packet: buffer, IsSnapshot: boolean?)
 	const Count = buffer.readu16(Packet, 0)
 	local Offset = 2
 	for _ = 1, Count do
@@ -153,11 +157,32 @@ const function ClientIdAssignment(Packet: buffer)
 		IdentifierRegistry.GenerateIdForName(Name, ID)
 	end
 
-	script:SetAttribute("ClientReady", true)
+	if IsSnapshot then
+		ReadyRegistry.SetClientReady()
+		PacketDispatcher.FlushBufferedPackets()
+	end
+
+	PacketDispatcher.RetryDeferredPackets()
+
+	if IsSnapshot then
+		Transmission.FireServerConnection("__ClientReady", "REMOTE_EVENT", Transmission.FireOptions({ Batch = false }))
+	end
+end
+
+const function OnPlayerRemoving(Player: Player)
+	ReadyRegistry.Remove(Player)
+end
+
+const function OnClientReady(Player: Player)
+	const Pending = ReadyRegistry.MarkReady(Player)
+	if #Pending > 0 then
+		BatchDispatcher.FlushPending(Player, Pending)
+	end
 end
 
 const function ServerInit(): { [Types.EventType]: Instance }
 	game:BindToClose(Destroy)
+	Players.PlayerRemoving:Connect(OnPlayerRemoving)
 
 	local InstanceFolder = script:FindFirstChild("Instances") :: Folder
 	if not InstanceFolder then
@@ -203,8 +228,6 @@ const function ServerInit(): { [Types.EventType]: Instance }
 	end
 
 	ExhaustionDetector.Setup()
-
-	script:SetAttribute("ServerReady", true)
 
 	print("[Dysconnect.Init()] Initialized networking on server successfully!")
 
@@ -266,6 +289,9 @@ const function Init(config: Config.InitConfig?)
 		if config.Batching then
 			Config.Batching = table.freeze(WriteMissingTableValues(config.Batching, Config.Batching))
 		end
+		if config.Readiness then
+			Config.Readiness = table.freeze(WriteMissingTableValues(config.Readiness, Config.Readiness))
+		end
 	end
 
 	const Instances = if IS_SERVER then ServerInit() else ClientInit()
@@ -274,9 +300,13 @@ const function Init(config: Config.InitConfig?)
 
 	Transmission.GoLive(Instances)
 
-	Transmission.SetConnection("__IdAssignment", "REMOTE_EVENT", if IS_SERVER then ServerIdAssignment else ClientIdAssignment)
+	if IS_SERVER then
+		Transmission.SetConnection("__IdAssignment", "REMOTE_EVENT", ServerIdAssignment)
+		Transmission.SetConnection("__ClientReady", "REMOTE_EVENT", OnClientReady)
+		script:SetAttribute("ServerReady", true)
+	else
+		Transmission.SetConnection("__IdAssignment", "REMOTE_EVENT", ClientIdAssignment)
 
-	if not IS_SERVER then
 		if not script:GetAttribute("ServerReady") then
 			script:GetAttributeChangedSignal("ServerReady"):Wait()
 		end

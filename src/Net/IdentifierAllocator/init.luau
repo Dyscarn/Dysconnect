@@ -9,7 +9,7 @@ const IDs = {} :: { [string]: number }
 const ReverseIDs = {} :: { [number]: string }
 
 const FreeIds = MinHeap.new()
-local NextId = 3
+local NextId = 4
 
 --[=[
 	@class IdentifierAllocator
